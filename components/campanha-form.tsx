@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { ApiError, apiFetchStatus } from "@/lib/api-status";
+import { diffCampanhas, snapshotCampanha } from "@/lib/campanha-snapshot";
 import { useToast } from "@/lib/toast-context";
 import { DeactivateMediaSourceModal } from "@/components/deactivate-media-source-modal";
 import { DateOnlyModal } from "@/components/date-only-modal";
@@ -469,7 +470,17 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
   // Protecao contra aba velha: o PATCH manda `expected_updated_at` (updated_at
   // da campanha quando o form carregou) e o backend devolve 409
   // `campanha_alterada` se alguem salvou depois. Sem opcao de forcar.
-  const [campanhaAlterada, setCampanhaAlterada] = useState(false);
+  // No 409 o form compara o servidor com a BASE carregada: conteudo igual ->
+  // reenvia sozinho com o updated_at novo (1x); diferente -> modal com a lista
+  // do que mudou (diffs null = nao deu pra comparar).
+  const [campanhaAlterada, setCampanhaAlterada] = useState<{
+    diffs: string[] | null;
+    payload: Record<string, any>;
+  } | null>(null);
+  // Base do controle de concorrencia: o estado da campanha que o form conhece
+  // (initial -> atualizado a cada save/toggle bem-sucedido com o form montado).
+  const baseRef = useRef<Campanha | null>(initial ?? null);
+  const baseUpdatedAtRef = useRef<string | null>(initial?.updated_at ?? null);
 
   // Remover publisher que ja tem PID salvo pede confirmacao (1 clique no
   // lixinho apagava todos os PIDs dele sem aviso).
@@ -691,7 +702,22 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
     pubIdx: number,
     msIdx: number,
     patch: Partial<MediaSourceRow>
-  ) =>
+  ) => {
+    // Toggle (pausar/reativar) ja foi gravado no servidor por rota propria:
+    // reflete na base pra nao contar como "alteracao de outra pessoa" no 409.
+    const msId = publishers[pubIdx]?.media_sources[msIdx]?.id;
+    const base = baseRef.current;
+    if (msId && base?.publishers && patch.active !== undefined) {
+      baseRef.current = {
+        ...base,
+        publishers: base.publishers.map((p) => ({
+          ...p,
+          media_sources: (p.media_sources ?? []).map((m) =>
+            m.id === msId ? { ...m, active: patch.active as boolean } : m
+          )
+        }))
+      };
+    }
     setPublishers((prev) =>
       prev.map((pub, i) =>
         i === pubIdx
@@ -704,6 +730,7 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
           : pub
       )
     );
+  };
   const addPublisherMediaSource = (pubIdx: number) =>
     setPublishers((prev) =>
       prev.map((pub, i) =>
@@ -942,6 +969,7 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
         link_android: string | null;
         link_view_ios: string | null;
         link_view_android: string | null;
+        active?: boolean;
       }[];
       payouts: { evento_nome: string; payout: number | null }[];
       moeda: Moeda;
@@ -1017,14 +1045,35 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
       const pub = publishers[i];
       const supplierId = pub.supplier_id || null;
       const nomeTrim = pub.nome.trim();
+      // Nomes de PID que ja existem no servidor pra este publisher (base). So
+      // media source NOVA (nome inedito no publisher, ou create) manda `active`
+      // explicito (nunca null); as existentes omitem `active` e o backend
+      // preserva o estado atual (mandar o da aba poderia pausar/reativar PID).
+      const basePub = (baseRef.current?.publishers ?? []).find((bp) =>
+        supplierId && bp.supplier_id
+          ? bp.supplier_id === supplierId
+          : (bp.nome ?? "").trim().toLowerCase() === nomeTrim.toLowerCase()
+      );
+      const baseMsNames = new Set(
+        (basePub?.media_sources ?? []).map((m) =>
+          (m.name ?? "").trim().toLowerCase()
+        )
+      );
       const cleanMs = pub.media_sources
-        .map((ms) => ({
-          name: ms.name.trim(),
-          link_ios: ms.link_ios.trim() || null,
-          link_android: ms.link_android.trim() || null,
-          link_view_ios: ms.link_view_ios.trim() || null,
-          link_view_android: ms.link_view_android.trim() || null
-        }))
+        .map((ms) => {
+          const msName = ms.name.trim();
+          // Sem par na base = backend nao acha estado previo -> manda o
+          // active da linha (true na nova; preserva pausa num PID renomeado).
+          const isNew = !isEdit || !baseMsNames.has(msName.toLowerCase());
+          return {
+            name: msName,
+            link_ios: ms.link_ios.trim() || null,
+            link_android: ms.link_android.trim() || null,
+            link_view_ios: ms.link_view_ios.trim() || null,
+            link_view_android: ms.link_view_android.trim() || null,
+            ...(isNew ? { active: ms.active !== false } : {})
+          };
+        })
         .filter((ms) => ms.name);
       // Pula publishers totalmente vazios (sem fornecedor, sem nome, sem ms,
       // sem payout, sem cap).
@@ -1160,8 +1209,8 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
       apps: cleanApps,
       publishers: cleanPublishers
     };
-    if (isEdit && initial?.updated_at) {
-      payload.expected_updated_at = initial.updated_at;
+    if (isEdit && baseUpdatedAtRef.current) {
+      payload.expected_updated_at = baseUpdatedAtRef.current;
     }
 
     await sendPayload(payload);
@@ -1172,7 +1221,10 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
   // replace total dos publishers apagaria esses PIDs (e o historico de pausa).
   // Nesse caso abrimos o modal de confirmacao; confirmar reenvia o MESMO payload
   // com `confirmar_remocao_pids: true`. Backend antigo (sem o 409) segue igual.
-  const sendPayload = async (payload: Record<string, any>) => {
+  const sendPayload = async (
+    payload: Record<string, any>,
+    opts: { autoRetried?: boolean } = {}
+  ) => {
     setSubmitting(true);
     try {
       const endpoint = isEdit ? `/campanhas/${campanhaId}` : "/campanhas";
@@ -1186,7 +1238,17 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
       } catch (err) {
         if (isEdit && isCampanhaAlterada(err)) {
           setPidRemocao(null);
-          setCampanhaAlterada(true);
+          const r = await reconciliarCampanhaAlterada(payload);
+          if (r.retry && !opts.autoRetried) {
+            // Ninguem mudou nada de verdade (so o updated_at andou): reenvia o
+            // MESMO payload com o updated_at atual do servidor. 1 tentativa.
+            await sendPayload(
+              { ...payload, expected_updated_at: r.updatedAt },
+              { autoRetried: true }
+            );
+            return;
+          }
+          setCampanhaAlterada({ diffs: r.diffs, payload });
           return;
         }
         const removidos = isEdit ? parsePidsRemovidos(err) : null;
@@ -1197,6 +1259,25 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
         throw err;
       }
       setPidRemocao(null);
+      setCampanhaAlterada(null);
+      // Save ok: a resposta do PATCH/POST e a campanha completa — vira a nova
+      // base (o form pode continuar montado, ex: pai sem redirect).
+      const savedAny = saved as Partial<Campanha> | null;
+      if (savedAny?.updated_at) baseUpdatedAtRef.current = savedAny.updated_at;
+      if (savedAny && Array.isArray(savedAny.publishers)) {
+        baseRef.current = savedAny as Campanha;
+      }
+      // O shape do PATCH difere um pouco do GET (ex: caps dos eventos); a base
+      // e comparada com o GET no 409, entao realinha pelo GET em background.
+      if (isEdit && campanhaId) {
+        void apiFetch(`/campanhas/${campanhaId}`)
+          .then((c: Campanha) => {
+            if (c?.updated_at && c.updated_at === baseUpdatedAtRef.current) {
+              baseRef.current = c;
+            }
+          })
+          .catch(() => {});
+      }
 
       // Template do e-mail de oferta: chamada separada, DEPOIS da campanha
       // salva. Try/catch proprio (saveTo nunca joga) — falha aqui nao pode cair
@@ -1230,6 +1311,53 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
     } finally {
       setSubmitting(false);
     }
+  };
+
+  // 409 campanha_alterada: busca o estado atual e compara com a base que o
+  // form carregou (conteudo, ignorando updated_at/ids). Igual -> pode reenviar
+  // com o updated_at novo; diferente -> lista do que mudou. Falha no GET ->
+  // diffs null (modal sem lista, nunca reenvia as cegas).
+  const reconciliarCampanhaAlterada = async (
+    payload: Record<string, any>
+  ): Promise<{ retry: boolean; updatedAt: string | null; diffs: string[] | null }> => {
+    try {
+      const atual = (await apiFetch(`/campanhas/${campanhaId}`)) as Campanha;
+      // 3o arg: o que o proprio payload quer gravar — se um 400 anterior ja
+      // gravou parte das MINHAS edicoes, isso nao conta como mudanca alheia.
+      const diffs = diffCampanhas(
+        snapshotCampanha(baseRef.current),
+        snapshotCampanha(atual),
+        snapshotCampanha(payload as unknown as Campanha)
+      );
+      const updatedAt = atual?.updated_at ?? null;
+      const podeReenviar =
+        diffs.length === 0 &&
+        !!updatedAt &&
+        updatedAt !== payload.expected_updated_at;
+      return { retry: podeReenviar, updatedAt, diffs };
+    } catch {
+      return { retry: false, updatedAt: null, diffs: null };
+    }
+  };
+
+  const copiarMinhasEdicoes = async (payload: Record<string, any>) => {
+    const { expected_updated_at: _e, confirmar_remocao_pids: _c, ...dados } =
+      payload;
+    const texto = JSON.stringify(dados, null, 2);
+    try {
+      await navigator.clipboard.writeText(texto);
+      toast.success(
+        "Edicoes copiadas (JSON). O form continua como voce deixou — recarregue quando quiser."
+      );
+    } catch {
+      toast.error("Nao consegui copiar pra area de transferencia.");
+    }
+    setCampanhaAlterada(null);
+    // Nova tentativa re-pergunta data efetiva / motivo de cap.
+    setCapEffectiveDate("");
+    setCapRenegPublishers([]);
+    setEventoCapReason("");
+    setEventoCapRenegEventos([]);
   };
 
   const moedaSym = moedaShort(moeda);
@@ -2050,7 +2178,15 @@ export function CampanhaForm({ initial, campanhaId, onSaved }: CampanhaFormProps
         />
       )}
 
-      {campanhaAlterada && <CampanhaAlteradaModal />}
+      {campanhaAlterada && (
+        <CampanhaAlteradaModal
+          diffs={campanhaAlterada.diffs}
+          onReload={() => window.location.reload()}
+          onCopyAndClose={() =>
+            void copiarMinhasEdicoes(campanhaAlterada.payload)
+          }
+        />
+      )}
 
       {confirmRemovePubIdx != null && publishers[confirmRemovePubIdx] && (
         <ConfirmRemovePublisherModal
@@ -2854,28 +2990,62 @@ function isCampanhaAlterada(err: unknown): boolean {
   return !!d && typeof d === "object" && d.code === "campanha_alterada";
 }
 
-function CampanhaAlteradaModal() {
+function CampanhaAlteradaModal({
+  diffs,
+  onReload,
+  onCopyAndClose
+}: {
+  diffs: string[] | null;
+  onReload: () => void;
+  onCopyAndClose: () => void;
+}) {
+  const MAX = 12;
+  const lista = diffs ?? [];
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-md rounded-xl border border-border bg-surface p-6 shadow-xl">
+      <div className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border border-border bg-surface p-6 shadow-xl">
         <div className="mb-3 flex items-start gap-2.5">
           <AlertCircle className="mt-0.5 h-5 w-5 flex-shrink-0 text-warning" />
           <h3 className="text-base font-semibold text-foreground">
             Campanha alterada
           </h3>
         </div>
-        <p className="mb-5 text-sm text-muted">
+        <p className="mb-3 text-sm text-muted">
           Esta campanha foi alterada por outra pessoa/aba desde que voce abriu.
-          Recarregue pra nao sobrescrever. Suas edicoes nesta tela serao
-          descartadas.
+          Nada foi salvo — pra nao sobrescrever a outra alteracao, recarregue e
+          refaca suas edicoes.
         </p>
-        <div className="flex justify-end">
+        {diffs == null ? (
+          <p className="mb-4 rounded-lg border border-border bg-background p-2.5 text-xs text-muted">
+            Nao foi possivel carregar o estado atual pra mostrar o que mudou.
+          </p>
+        ) : lista.length > 0 ? (
+          <div className="mb-4 min-h-0 flex-1 overflow-y-auto rounded-lg border border-border bg-background p-3">
+            <p className="mb-1.5 text-xs font-semibold text-foreground">
+              O que mudou no servidor:
+            </p>
+            <ul className="list-disc space-y-0.5 pl-4 text-xs text-muted">
+              {lista.slice(0, MAX).map((d, i) => (
+                <li key={i}>{d}</li>
+              ))}
+              {lista.length > MAX && <li>+{lista.length - MAX} outras</li>}
+            </ul>
+          </div>
+        ) : null}
+        <div className="flex flex-wrap justify-end gap-2">
           <button
             type="button"
-            onClick={() => window.location.reload()}
+            onClick={onCopyAndClose}
+            className="rounded-lg border border-border bg-background px-4 py-2 text-sm text-muted transition-colors hover:text-foreground"
+          >
+            Fechar e copiar minhas edicoes
+          </button>
+          <button
+            type="button"
+            onClick={onReload}
             className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-black transition-opacity hover:opacity-90"
           >
-            Recarregar
+            Recarregar (descarta minhas edicoes)
           </button>
         </div>
       </div>
